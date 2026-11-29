@@ -3,6 +3,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 class Task extends Model
 {
     use HasUuids;
@@ -11,4 +12,5 @@ class Task extends Model
     protected function casts(): array { return ['due_date' => 'datetime', 'completed_at' => 'datetime']; }
     public function user(): BelongsTo { return $this->belongsTo(User::class); }
     public function course(): BelongsTo { return $this->belongsTo(Course::class); }
+    public function googleLink(): HasOne { return $this->hasOne(GoogleEventLink::class); }
 }
