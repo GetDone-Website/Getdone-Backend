@@ -90,7 +90,22 @@ class UserController extends ApiController
 
     public function onboarding(Request $request)
     {
-        $payload = $request->validate(['onboarding' => ['required', 'array'], 'onboarding.entryYear' => ['nullable','integer','min:1990','max:2200'], 'onboarding.activeSemester' => ['nullable','integer','min:1','max:100'], 'onboarding.targetSks' => ['nullable','integer','min:0','max:50'], 'onboarding.courses' => ['sometimes','array','max:100'], 'onboarding.arrears' => ['sometimes','array','max:100']]);
+        $payload = $request->validate([
+            'onboarding' => ['required', 'array'],
+            'onboarding.entryYear' => ['nullable', 'integer', 'min:1990', 'max:2200'],
+            'onboarding.academicStartYear' => ['nullable', 'integer', 'min:1990', 'max:2200'],
+            'onboarding.semesterTerm' => ['nullable', 'string', Rule::in(['ganjil', 'genap'])],
+            'onboarding.activeSemester' => ['nullable', 'integer', 'min:1', 'max:100'],
+            'onboarding.targetSks' => ['nullable', 'integer', 'min:0', 'max:50'],
+            'onboarding.courses' => ['sometimes', 'array', 'max:100'],
+            'onboarding.arrears' => ['sometimes', 'array', 'max:100'],
+            'onboarding.skippedCurrentCourses' => ['sometimes', 'boolean'],
+            'onboarding.coursesSynced' => ['sometimes', 'boolean'],
+            'onboarding.preferences' => ['sometimes', 'array'],
+            'onboarding.preferences.deadlineReminder' => ['sometimes', 'boolean'],
+            'onboarding.preferences.calendarSync' => ['sometimes', 'boolean'],
+            'onboarding.savedAt' => ['nullable', 'string', 'max:64'],
+        ]);
         $request->user()->update(['onboarding_data' => $payload['onboarding']]);
         return $this->ok($request->user()->onboarding_data, 'Konfigurasi akademik disimpan.');
     }

@@ -142,4 +142,38 @@ class CourseContractTest extends TestCase
         $this->assertCount(120, $rows);
         $this->assertNotContains('lama', array_column($rows, 'task_title'));
     }
+
+    public function test_onboarding_preserves_academic_period_and_sync_flags(): void
+    {
+        [$a] = $this->newUser('onboard@example.com');
+        $this->withToken($a);
+
+        $onboarding = [
+            'entryYear' => 2024,
+            'academicStartYear' => 2026,
+            'semesterTerm' => 'ganjil',
+            'activeSemester' => 5,
+            'targetSks' => 18,
+            'courses' => [['name' => 'Basis Data', 'code' => 'CS201', 'credits' => 3]],
+            'arrears' => [],
+            'skippedCurrentCourses' => false,
+            'coursesSynced' => true,
+            'preferences' => ['deadlineReminder' => true, 'calendarSync' => false],
+            'savedAt' => '2026-11-28T00:00:00.000Z',
+        ];
+
+        $this->postJson('/api/users/onboarding', ['onboarding' => $onboarding])
+            ->assertOk()
+            ->assertJsonPath('data.academicStartYear', 2026)
+            ->assertJsonPath('data.semesterTerm', 'ganjil')
+            ->assertJsonPath('data.coursesSynced', true);
+
+        $this->getJson('/api/users/me')
+            ->assertOk()
+            ->assertJsonPath('data.onboarding_data.academicStartYear', 2026)
+            ->assertJsonPath('data.onboarding_data.semesterTerm', 'ganjil')
+            ->assertJsonPath('data.onboarding_data.activeSemester', 5)
+            ->assertJsonPath('data.onboarding_data.coursesSynced', true)
+            ->assertJsonPath('data.onboarding_data.preferences.deadlineReminder', true);
+    }
 }
