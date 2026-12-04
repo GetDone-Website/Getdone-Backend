@@ -1,6 +1,7 @@
 <?php
 namespace App\Models;
 
+use App\Notifications\ResetPasswordNotification;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
@@ -22,4 +23,9 @@ class User extends Authenticatable
     public function tasks(): HasMany { return $this->hasMany(Task::class); }
     public function focusSessions(): HasMany { return $this->hasMany(FocusSession::class); }
     public function googleAccount(): HasOne { return $this->hasOne(GoogleAccount::class); }
+
+    public function sendPasswordResetNotification($token): void
+    {
+        $this->notify(new ResetPasswordNotification($token));
+    }
 }

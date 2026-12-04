@@ -68,17 +68,82 @@ class GoogleController extends ApiController
         return $this->ok(['url' => $this->client->authUrl($state)]);
     }
 
-    /** Tujuan pengalihan dari Google. Rute publik: identitas pengguna berasal dari `state`, bukan token Bearer. */
+    /** URL otorisasi Google untuk Login / Register publik (tanpa harus login dulu). */
+    public function authRedirect(Request $request): RedirectResponse|JsonResponse
+    {
+        if (! $this->client->configured()) {
+            if ($request->expectsJson()) {
+                return $this->fail('Google belum dikonfigurasi di server (isi GOOGLE_CLIENT_ID dan GOOGLE_CLIENT_SECRET di .env).', 409, 'google_not_configured');
+            }
+            return redirect()->away(config('services.google.frontend_url') . '/login?google_error=not_configured');
+        }
+        $state = Crypt::encryptString(json_encode([
+            'mode' => 'auth',
+            'exp' => time() + self::STATE_TTL,
+            'n' => Str::random(16),
+        ]));
+        return redirect()->away($this->client->authUrl($state, GoogleClient::AUTH_SCOPES, 'select_account'));
+    }
+
+    /** Tujuan pengalihan dari Google. Rute publik: identitas/mode berasal dari `state` terenkripsi. */
     public function callback(Request $request): RedirectResponse
     {
         $back = fn (string $result, ?string $reason = null) => redirect()->away(
             config('services.google.frontend_url') . '/profile?' . http_build_query(array_filter(['google' => $result, 'reason' => $reason]))
         );
-        if ($request->query('error')) return $back('error', $request->query('error') === 'access_denied' ? 'denied' : 'google_error');
+        $authBack = fn (array $params) => redirect()->away(
+            config('services.google.frontend_url') . '/auth/google/callback#' . http_build_query($params)
+        );
 
         try { $payload = json_decode(Crypt::decryptString((string) $request->query('state')), true); }
         catch (DecryptException) { return $back('error', 'invalid_state'); }
         if (! is_array($payload) || ($payload['exp'] ?? 0) < time()) return $back('error', 'invalid_state');
+
+        if (($payload['mode'] ?? '') === 'auth') {
+            if ($request->query('error')) {
+                return $authBack(['error' => $request->query('error') === 'access_denied' ? 'denied' : 'google_error']);
+            }
+            $code = (string) $request->query('code');
+            if ($code === '') return $authBack(['error' => 'google_error']);
+
+            try {
+                $tokens = $this->client->exchangeCode($code);
+                $info = $this->client->userInfo($tokens['access_token']);
+                $sub = (string) ($info['sub'] ?? '');
+                $email = mb_strtolower(trim((string) ($info['email'] ?? '')));
+                if ($sub === '' || $email === '') return $authBack(['error' => 'google_error']);
+
+                $user = User::where('email', $email)->first()
+                    ?? GoogleAccount::where('google_sub', $sub)->first()?->user;
+
+                $isNewUser = false;
+                if ($user) {
+                    if (empty($user->avatar_url) && ! empty($info['picture'])) {
+                        $user->forceFill(['avatar_url' => (string) $info['picture']])->save();
+                    }
+                } else {
+                    $isNewUser = true;
+                    $user = User::create([
+                        'full_name' => trim((string) ($info['name'] ?? '')) ?: 'Mahasiswa GetDone',
+                        'email' => $email,
+                        'avatar_url' => ! empty($info['picture']) ? (string) $info['picture'] : null,
+                        'password' => Str::random(32),
+                    ]);
+                }
+
+                $needsOnboarding = empty($user->nim) || empty($user->onboarding_data);
+                $token = $user->createToken('getdone-web')->plainTextToken;
+                return $authBack([
+                    'token' => $token,
+                    'is_new_user' => $isNewUser ? '1' : '0',
+                    'needs_onboarding' => $needsOnboarding ? '1' : '0',
+                ]);
+            } catch (GoogleApiException) {
+                return $authBack(['error' => 'google_error']);
+            }
+        }
+
+        if ($request->query('error')) return $back('error', $request->query('error') === 'access_denied' ? 'denied' : 'google_error');
         $user = User::find($payload['u'] ?? null);
         if (! $user) return $back('error', 'invalid_state');
         $code = (string) $request->query('code');

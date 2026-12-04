@@ -16,6 +16,7 @@ class GoogleClient
     public const REQUIRED_SCOPE = 'https://www.googleapis.com/auth/calendar.app.created';
     public const READ_SCOPE = 'https://www.googleapis.com/auth/calendar.events.readonly';
     public const SCOPES = ['openid', 'email', self::REQUIRED_SCOPE, self::READ_SCOPE];
+    public const AUTH_SCOPES = ['openid', 'email', 'profile'];
 
     private const AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
     private const TOKEN = 'https://oauth2.googleapis.com/token';
@@ -28,18 +29,23 @@ class GoogleClient
         return filled(config('services.google.client_id')) && filled(config('services.google.client_secret'));
     }
 
-    public function authUrl(string $state): string
+    public function authUrl(string $state, ?array $scopes = null, string $prompt = 'consent'): string
     {
-        return self::AUTH . '?' . http_build_query([
+        $params = [
             'client_id' => config('services.google.client_id'),
             'redirect_uri' => config('services.google.redirect'),
             'response_type' => 'code',
-            'scope' => implode(' ', self::SCOPES),
-            'access_type' => 'offline',   // agar Google mengembalikan refresh token
-            'prompt' => 'consent',        // refresh token hanya dikirim saat persetujuan; paksa agar selalu ada
+            'scope' => implode(' ', $scopes ?? self::SCOPES),
             'include_granted_scopes' => 'true',
             'state' => $state,
-        ], '', '&', PHP_QUERY_RFC3986);
+        ];
+        if ($scopes === null) {
+            $params['access_type'] = 'offline'; // agar Google mengembalikan refresh token untuk sinkronisasi kalender
+        }
+        if ($prompt !== '') {
+            $params['prompt'] = $prompt;
+        }
+        return self::AUTH . '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
     }
 
     /** @return array<string,mixed> */

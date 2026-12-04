@@ -18,6 +18,9 @@ Route::get('/health', function () {
 Route::prefix('auth')->group(function () {
     Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:6,1');
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
+    Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:6,1');
+    Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:6,1');
+    Route::get('/google/redirect', [GoogleController::class, 'authRedirect'])->middleware('throttle:20,1');
 });
 
 // Tujuan pengalihan OAuth Google: publik (identitas pengguna dibawa oleh `state` terenkripsi).

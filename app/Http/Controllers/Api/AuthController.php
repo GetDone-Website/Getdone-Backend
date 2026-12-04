@@ -3,6 +3,7 @@ namespace App\Http\Controllers\Api;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Password;
 use Illuminate\Validation\ValidationException;
 
 class AuthController extends ApiController
@@ -37,5 +38,40 @@ class AuthController extends ApiController
     {
         $request->user()->currentAccessToken()?->delete();
         return $this->ok(null, 'Logout berhasil.');
+    }
+
+    public function forgotPassword(Request $request)
+    {
+        $data = $request->validate(['email' => ['required', 'email']]);
+        $email = mb_strtolower(trim($data['email']));
+        Password::broker()->sendResetLink(['email' => $email]);
+
+        return $this->ok(null, 'Jika email terdaftar, tautan reset kata sandi telah dikirim ke email Anda.');
+    }
+
+    public function resetPassword(Request $request)
+    {
+        $data = $request->validate([
+            'token' => ['required', 'string'],
+            'email' => ['required', 'email'],
+            'password' => ['required', 'string', 'min:8', 'max:255', 'confirmed'],
+        ]);
+        $data['email'] = mb_strtolower(trim($data['email']));
+
+        $status = Password::broker()->reset(
+            $data,
+            function (User $user, string $password) {
+                $user->forceFill(['password' => $password])->save();
+                $user->tokens()->delete();
+            }
+        );
+
+        if ($status !== Password::PASSWORD_RESET) {
+            throw ValidationException::withMessages([
+                'token' => ['Token reset kata sandi tidak valid atau sudah kedaluwarsa.'],
+            ]);
+        }
+
+        return $this->ok(null, 'Kata sandi berhasil diperbarui. Silakan masuk dengan kata sandi baru.');
     }
 }
