@@ -4,9 +4,10 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
 class Task extends Model
 {
-    use HasUuids;
+    use HasUuids, SoftDeletes;
     protected $table = 'getdone_tasks';
     protected $fillable = ['course_id','title','description','due_date','priority','status','completed_at'];
     protected function casts(): array { return ['due_date' => 'datetime', 'completed_at' => 'datetime']; }

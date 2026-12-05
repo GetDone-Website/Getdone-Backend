@@ -40,6 +40,11 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/courses/{course}/contract', [CourseController::class, 'deleteContract']);
     Route::get('/schedules/week', [CourseScheduleController::class, 'week']);
     Route::apiResource('/schedules', CourseScheduleController::class)->only(['index', 'store', 'show', 'update', 'destroy']);
+    Route::get('/tasks/completed', [TaskController::class, 'completed']);
+    Route::get('/tasks/trashed', [TaskController::class, 'trashed']);
+    Route::post('/tasks/bulk-delete', [TaskController::class, 'bulkDestroy']);
+    Route::post('/tasks/{task}/restore', [TaskController::class, 'restore']);
+    Route::delete('/tasks/{task}/force', [TaskController::class, 'forceDestroy']);
     Route::apiResource('/tasks', TaskController::class)->only(['index', 'store', 'show', 'update', 'destroy']);
     Route::get('/dashboard/summary', [AnalyticsController::class, 'dashboard']);
     Route::get('/analytics', [AnalyticsController::class, 'index']);
