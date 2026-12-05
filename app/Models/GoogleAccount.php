@@ -19,6 +19,7 @@ class GoogleAccount extends Model
             'refresh_token' => 'encrypted',
             'token_expires_at' => 'datetime',
             'last_synced_at' => 'datetime',
+            'sync_course_schedules' => 'boolean',
         ];
     }
     public function user(): BelongsTo { return $this->belongsTo(User::class); }

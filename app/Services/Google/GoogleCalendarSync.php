@@ -1,7 +1,9 @@
 <?php
 namespace App\Services\Google;
 
+use App\Models\CourseSchedule;
 use App\Models\GoogleAccount;
+use App\Models\GoogleCourseEventLink;
 use App\Models\GoogleEventLink;
 use App\Models\Task;
 use Carbon\Carbon;
@@ -22,7 +24,39 @@ class GoogleCalendarSync
     public const PUSH_CHUNK = 25;
     public const IMPORT_MAX = 50;
 
-    public function __construct(private GoogleClient $client, private TaskEventMapper $mapper) {}
+    public function __construct(
+        private GoogleClient $client,
+        private TaskEventMapper $mapper,
+        private ScheduleEventMapper $scheduleMapper,
+    ) {}
+
+    /** @var array<string,bool> jadwal yang menunggu didorong ke Google setelah respons dikirim */
+    private array $deferredSchedulePushes = [];
+    private bool $deferredSchedulePushRegistered = false;
+
+    /**
+     * Menjadwalkan dorongan jadwal ke Google SETELAH respons dikirim. Panggilan Google memakan sekitar 2 detik,
+     * jadi menunggunya di dalam request membuat penyimpanan jadwal di web terasa lambat. Bila gagal, jadwal
+     * tetap tersimpan dan akan diulang oleh pushPendingSchedules pada sinkronisasi berikutnya.
+     */
+    public function queueSchedulePush(CourseSchedule $schedule): void
+    {
+        $this->deferredSchedulePushes[(string) $schedule->id] = true;
+
+        if ($this->deferredSchedulePushRegistered) return;
+        $this->deferredSchedulePushRegistered = true;
+
+        app()->terminating(function (): void {
+            $ids = array_keys($this->deferredSchedulePushes);
+            $this->deferredSchedulePushes = [];
+            foreach ($ids as $id) {
+                $schedule = CourseSchedule::find($id);
+                if (! $schedule) continue;
+                try { $this->pushSchedule($schedule->load('course')); }
+                catch (\Throwable $e) { Log::warning('Google jadwal gagal (jadwal tetap tersimpan): ' . $e->getMessage(), ['schedule' => $id]); }
+            }
+        });
+    }
 
     public function accountFor(string $userId): ?GoogleAccount
     {
@@ -130,6 +164,214 @@ class GoogleCalendarSync
         return ['pushed' => $pushed, 'failed' => $failed, 'remaining' => $remaining];
     }
 
+    // ---------------------------------------------------------------- jadwal
+
+    /** Mendorong satu jadwal kuliah sebagai acara berulang mingguan. $quick=true dipakai saat menyimpan jadwal. */
+    public function pushSchedule(CourseSchedule $schedule, bool $quick = false): void
+    {
+        $account = $this->accountFor($schedule->user_id);
+        if (! $account || ! $account->sync_course_schedules) return;
+        $course = $schedule->relationLoaded('course') ? $schedule->course : $schedule->course()->first();
+        $body = $this->scheduleMapper->toEvent($schedule, $course?->title, $course?->code);
+        if (! $body) return;
+
+        $cal = rawurlencode($account->calendar_id);
+        $link = GoogleCourseEventLink::where('schedule_id', $schedule->id)->first();
+        if ($link) {
+            $res = $this->client->call($account, 'PATCH', "/calendars/{$cal}/events/" . rawurlencode($link->google_event_id), [], $body, $quick);
+            if (! in_array($res->status(), [404, 410], true)) {
+                $this->client->expect($res);
+                $link->forceFill(['etag' => $res->json('etag'), 'google_updated_at' => $this->parseTime($res->json('updated')), 'synced_at' => now()])->save();
+                return;
+            }
+            $link->delete(); // acara dihapus di Google: buat ulang di bawah
+        }
+
+        $res = $this->client->expect($this->client->call($account, 'POST', "/calendars/{$cal}/events", [], $body, $quick));
+        GoogleCourseEventLink::create([
+            'user_id' => $schedule->user_id,
+            'schedule_id' => $schedule->id,
+            'calendar_id' => $account->calendar_id,
+            'google_event_id' => $res->json('id'),
+            'origin' => 'push',
+            'etag' => $res->json('etag'),
+            'google_updated_at' => $this->parseTime($res->json('updated')),
+            'synced_at' => now(),
+        ]);
+    }
+
+    public function deleteScheduleEvent(CourseSchedule $schedule): void
+    {
+        $link = GoogleCourseEventLink::where('schedule_id', $schedule->id)->first();
+        if (! $link) return;
+
+        $scheduleId = $schedule->id;
+        $userId = $schedule->user_id;
+        $calendarId = $link->calendar_id;
+        $eventId = $link->google_event_id;
+        $link->delete();
+
+        app()->terminating(function () use ($scheduleId, $userId, $calendarId, $eventId) {
+            try {
+                $account = $this->accountFor($userId);
+                if (! $account) return;
+
+                $res = $this->client->call(
+                    $account,
+                    'DELETE',
+                    '/calendars/' . rawurlencode($calendarId) . '/events/' . rawurlencode($eventId),
+                    [],
+                    null,
+                    true,
+                );
+                if (! in_array($res->status(), [200, 204, 404, 410], true)) $this->client->expect($res);
+            } catch (\Throwable $e) {
+                Log::warning('Google jadwal gagal dihapus setelah respons: ' . $e->getMessage(), [
+                    'schedule' => $scheduleId,
+                    'event' => $eventId,
+                ]);
+            }
+        });
+    }
+
+    /**
+     * Mengirim jadwal yang belum punya acara atau berubah sejak sinkron terakhir.
+     * @return array{pushed:int, failed:int, remaining:int}
+     */
+    public function pushPendingSchedules(GoogleAccount $account): array
+    {
+        if (! $account->sync_course_schedules) {
+            return ['pushed' => 0, 'failed' => 0, 'remaining' => 0];
+        }
+
+        $uid = $account->user_id;
+        $unlinked = CourseSchedule::where('user_id', $uid)->whereDoesntHave('googleLink');
+        $dirty = CourseSchedule::where('user_id', $uid)->whereHas('googleLink', fn ($q) => $q
+            ->whereColumn('getdone_course_schedules.updated_at', '>', 'getdone_google_course_event_links.synced_at'));
+
+        $batch = $unlinked->clone()->orderBy('created_at')->limit(self::PUSH_CHUNK)->get();
+        if ($batch->count() < self::PUSH_CHUNK) {
+            $batch = $batch->concat($dirty->clone()->orderBy('updated_at')->limit(self::PUSH_CHUNK - $batch->count())->get());
+        }
+        $pushed = 0; $failed = 0;
+        foreach ($batch as $schedule) {
+            try { $this->pushSchedule($schedule); $pushed++; }
+            catch (GoogleReauthRequired $e) { throw $e; }
+            catch (GoogleApiException $e) {
+                $failed++;
+                Log::warning('Google jadwal gagal: ' . $e->getMessage(), ['schedule' => $schedule->id]);
+                if ($e->reason === 'accessNotConfigured') throw $e;
+            }
+        }
+        return ['pushed' => $pushed, 'failed' => $failed, 'remaining' => $unlinked->count() + $dirty->count()];
+    }
+
+    /** Sinkronkan satu batch jadwal setelah pengguna mengaktifkan sinkronisasi jadwal. */
+    public function syncCourseSchedules(GoogleAccount $account): array
+    {
+        $this->ensureCalendar($account);
+        $orphans = $this->reconcileCourseScheduleEvents($account);
+        return [...$this->pushPendingSchedules($account), ...$orphans];
+    }
+
+    /**
+     * Reconcile GetDone-owned recurring events so stale events left by older deletes are removed,
+     * valid events without a local link are adopted, and missing remote events can be recreated.
+     * @return array{orphaned_deleted:int, orphaned_failed:int}
+     */
+    private function reconcileCourseScheduleEvents(GoogleAccount $account): array
+    {
+        if (! $account->sync_course_schedules) {
+            return ['orphaned_deleted' => 0, 'orphaned_failed' => 0];
+        }
+
+        $calendarId = $account->calendar_id;
+        $calendarPath = '/calendars/' . rawurlencode($calendarId);
+        $validScheduleIds = array_fill_keys(
+            CourseSchedule::where('user_id', $account->user_id)->pluck('id')->map(fn ($id) => (string) $id)->all(),
+            true,
+        );
+        $links = GoogleCourseEventLink::where('user_id', $account->user_id)
+            ->where('calendar_id', $calendarId)
+            ->get()
+            ->keyBy(fn ($link) => (string) $link->schedule_id);
+
+        $events = [];
+        $pageToken = null;
+        do {
+            $query = ['showDeleted' => 'false', 'singleEvents' => 'false', 'maxResults' => 250];
+            if ($pageToken) $query['pageToken'] = $pageToken;
+
+            $response = $this->client->expect(
+                $this->client->call($account, 'GET', "{$calendarPath}/events", $query),
+                [200],
+            );
+            foreach ($response->json('items', []) as $event) {
+                $scheduleId = $event['extendedProperties']['private'][ScheduleEventMapper::PROP_SCHEDULE_ID] ?? null;
+                $eventId = $event['id'] ?? null;
+                if (! $scheduleId || ! $eventId) continue;
+                $events[] = ['id' => $eventId, 'schedule_id' => (string) $scheduleId, 'event' => $event];
+            }
+            $pageToken = $response->json('nextPageToken');
+        } while ($pageToken);
+
+        $deleted = 0;
+        $failed = 0;
+        $foundEventIds = [];
+        foreach ($events as $entry) {
+            $scheduleId = $entry['schedule_id'];
+            $eventId = $entry['id'];
+            $link = $links->get($scheduleId);
+            $isOrphan = ! isset($validScheduleIds[$scheduleId]);
+            $isDuplicate = $link && $link->google_event_id !== $eventId;
+
+            if ($isOrphan || $isDuplicate) {
+                try {
+                    $response = $this->client->call(
+                        $account,
+                        'DELETE',
+                        "{$calendarPath}/events/" . rawurlencode($eventId),
+                        [],
+                        null,
+                        true,
+                    );
+                    if (! in_array($response->status(), [200, 204, 404, 410], true)) $this->client->expect($response);
+                    GoogleCourseEventLink::where('calendar_id', $calendarId)->where('google_event_id', $eventId)->delete();
+                    $deleted++;
+                } catch (\Throwable $e) {
+                    $failed++;
+                    Log::warning('Google acara jadwal lama gagal dihapus: ' . $e->getMessage(), [
+                        'schedule' => $scheduleId,
+                        'event' => $eventId,
+                    ]);
+                }
+                continue;
+            }
+
+            $foundEventIds[$eventId] = true;
+            if (! $link) {
+                $event = $entry['event'];
+                $link = GoogleCourseEventLink::create([
+                    'user_id' => $account->user_id,
+                    'schedule_id' => $scheduleId,
+                    'calendar_id' => $calendarId,
+                    'google_event_id' => $eventId,
+                    'origin' => 'push',
+                    'etag' => $event['etag'] ?? null,
+                    'google_updated_at' => $this->parseTime($event['updated'] ?? null),
+                    'synced_at' => now(),
+                ]);
+                $links->put($scheduleId, $link);
+            }
+        }
+
+        foreach ($links as $link) {
+            if (! isset($foundEventIds[$link->google_event_id])) $link->delete();
+        }
+
+        return ['orphaned_deleted' => $deleted, 'orphaned_failed' => $failed];
+    }
+
     // ------------------------------------------------------------------- pull
 
     /** @return array{updated:int, created:int, unlinked:int, orphans:int} */
@@ -171,8 +413,13 @@ class GoogleCalendarSync
         $id = $event['id'] ?? null;
         if (! $id) return;
         $uid = $account->user_id;
-        $link = GoogleEventLink::where('user_id', $uid)->where('calendar_id', $account->calendar_id)->where('google_event_id', $id)->first();
         $cancelled = ($event['status'] ?? 'confirmed') === 'cancelled';
+
+        // Jadwal kuliah hanya mengalir dari GetDone ke Google; jangan impor instance berulang sebagai tautan/tugas.
+        $scheduleId = $event['extendedProperties']['private'][ScheduleEventMapper::PROP_SCHEDULE_ID] ?? null;
+        if ($scheduleId) return;
+
+        $link = GoogleEventLink::where('user_id', $uid)->where('calendar_id', $account->calendar_id)->where('google_event_id', $id)->first();
 
         if ($cancelled) {
             if ($link) { $link->delete(); $counts['unlinked']++; } // tugas tetap ada (tidak menghapus data tanpa sepengetahuan pengguna)
@@ -231,8 +478,13 @@ class GoogleCalendarSync
         // Tarik dulu, baru dorong: edit Google yang lebih baru tidak boleh tertimpa tugas lokal yang lebih lama.
         $pull = $this->pull($account);
         $push = $this->pushPending($account);
+        $orphans = $this->reconcileCourseScheduleEvents($account);
+        $schedule = [
+            ...$this->pushPendingSchedules($account),
+            ...$orphans,
+        ];
         $account->forceFill(['last_synced_at' => now(), 'last_error' => null, 'status' => 'connected'])->save();
-        return ['push' => $push, 'pull' => $pull, 'remaining' => $push['remaining']];
+        return ['push' => $push, 'schedule' => $schedule, 'pull' => $pull, 'remaining' => $push['remaining'] + $schedule['remaining']];
     }
 
     // ----------------------------------------------------------------- impor
@@ -304,6 +556,7 @@ class GoogleCalendarSync
         $token = $account->refresh_token ?: $account->access_token;
         if ($token) $this->client->revoke($token);
         GoogleEventLink::where('user_id', $account->user_id)->delete();
+        GoogleCourseEventLink::where('user_id', $account->user_id)->delete();
         $account->delete();
     }
 

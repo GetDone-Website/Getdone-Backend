@@ -20,6 +20,7 @@ class User extends Authenticatable
         return ['password' => 'hashed', 'onboarding_data' => 'array', 'email_verified_at' => 'datetime'];
     }
     public function courses(): HasMany { return $this->hasMany(Course::class); }
+    public function courseSchedules(): HasMany { return $this->hasMany(CourseSchedule::class); }
     public function tasks(): HasMany { return $this->hasMany(Task::class); }
     public function focusSessions(): HasMany { return $this->hasMany(FocusSession::class); }
     public function googleAccount(): HasOne { return $this->hasOne(GoogleAccount::class); }

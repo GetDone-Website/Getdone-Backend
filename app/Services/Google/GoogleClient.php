@@ -2,9 +2,11 @@
 namespace App\Services\Google;
 
 use App\Models\GoogleAccount;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 
 /**
@@ -81,17 +83,22 @@ class GoogleClient
      */
     public function call(GoogleAccount $account, string $method, string $path, array $query = [], ?array $json = null, bool $quick = false): Response
     {
-        if (! $account->token_expires_at || $account->token_expires_at->lte(now()->addSeconds(60))) $this->refresh($account);
-        $response = $this->send($account, $method, $path, $query, $json, $quick);
-        if ($response->status() === 401) {
-            $this->refresh($account);
+        try {
+            if (! $account->token_expires_at || $account->token_expires_at->lte(now()->addSeconds(60))) $this->refresh($account);
             $response = $this->send($account, $method, $path, $query, $json, $quick);
             if ($response->status() === 401) {
-                $this->markReauth($account, 'Google menolak token akses.');
-                throw new GoogleReauthRequired();
+                $this->refresh($account);
+                $response = $this->send($account, $method, $path, $query, $json, $quick);
+                if ($response->status() === 401) {
+                    $this->markReauth($account, 'Google menolak token akses.');
+                    throw new GoogleReauthRequired();
+                }
             }
+            return $response;
+        } catch (DecryptException) {
+            $this->markReauth($account, 'Izin Google perlu diperbarui.');
+            throw new GoogleReauthRequired();
         }
-        return $response;
     }
 
     /** Memastikan respons sukses; selain itu melempar GoogleApiException berisi alasan dari Google. */
@@ -162,6 +169,8 @@ class GoogleClient
 
     public function markReauth(GoogleAccount $account, string $message): void
     {
-        $account->forceFill(['status' => 'needs_reauth', 'last_error' => $message])->save();
+        DB::table($account->getTable())
+            ->where('id', $account->getKey())
+            ->update(['status' => 'needs_reauth', 'last_error' => $message, 'updated_at' => now()]);
     }
 }

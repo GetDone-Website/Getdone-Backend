@@ -18,7 +18,10 @@ class Course extends Model
 
     protected static function booted(): void
     {
-        static::deleting(function (Course $course) { $course->deleteContractFile(); });
+        static::deleting(function (Course $course) {
+            $course->deleteContractFile();
+            $course->schedules()->get()->each->delete();
+        });
     }
 
     /** Misi disimpan sebagai JSON; selalu dikembalikan sebagai array (kosong bila belum diisi). */
@@ -49,4 +52,5 @@ class Course extends Model
 
     public function user(): BelongsTo { return $this->belongsTo(User::class); }
     public function tasks(): HasMany { return $this->hasMany(Task::class); }
+    public function schedules(): HasMany { return $this->hasMany(CourseSchedule::class); }
 }

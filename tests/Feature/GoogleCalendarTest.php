@@ -2,6 +2,7 @@
 namespace Tests\Feature;
 
 use App\Models\GoogleAccount;
+use App\Models\GoogleCourseEventLink;
 use App\Models\GoogleEventLink;
 use App\Models\Task;
 use App\Models\User;
@@ -72,6 +73,135 @@ class GoogleCalendarTest extends TestCase
         $this->assertSame('consent', $q['prompt']);
         $this->assertStringContainsString('calendar.app.created', $q['scope']);
         $this->assertSame(['u' => true], ['u' => isset(json_decode(Crypt::decryptString($q['state']), true)['u'])]);
+    }
+
+    public function test_course_schedule_sync_requires_separate_user_opt_in(): void
+    {
+        [$t, $uid] = $this->user();
+        $course = $this->course($t);
+        $this->connect($uid);
+        $this->as($t);
+
+        $this->getJson('/api/google/status')
+            ->assertOk()
+            ->assertJsonPath('data.schedule_sync_enabled', false);
+
+        $payload = [
+            'course_id' => $course,
+            'type' => 'teori',
+            'day' => 'Senin',
+            'start_time' => '09:00',
+            'end_time' => '11:00',
+            'room' => '203',
+            'lecturer' => 'Dosen',
+        ];
+        $scheduleId = $this->postJson('/api/schedules', $payload)
+            ->assertCreated()
+            ->json('data.id');
+        $this->assertSame(0, GoogleCourseEventLink::count());
+
+        $this->putJson('/api/google/course-schedule-sync', ['enabled' => true])
+            ->assertOk()
+            ->assertJsonPath('data.schedule_sync_enabled', true);
+        $this->postJson('/api/google/course-schedules/sync')
+            ->assertOk()
+            ->assertJsonPath('data.pushed', 1)
+            ->assertJsonPath('data.remaining', 0);
+
+        $link = GoogleCourseEventLink::where('schedule_id', $scheduleId)->firstOrFail();
+        $this->assertArrayHasKey($link->google_event_id, $this->g->events['cal-1']);
+
+        $patchCount = count(array_filter($this->g->log, fn ($entry) => str_starts_with($entry, 'PATCH ')));
+        $this->putJson("/api/schedules/$scheduleId", [...$payload, 'start_time' => '11:00', 'end_time' => '13:00'])->assertOk();
+        $this->assertSame($patchCount + 1, count(array_filter($this->g->log, fn ($entry) => str_starts_with($entry, 'PATCH '))));
+
+        $this->putJson('/api/google/course-schedule-sync', ['enabled' => false])
+            ->assertOk()
+            ->assertJsonPath('data.schedule_sync_enabled', false);
+        $patchCount = count(array_filter($this->g->log, fn ($entry) => str_starts_with($entry, 'PATCH ')));
+        $this->putJson("/api/schedules/$scheduleId", [...$payload, 'day' => 'Selasa'])->assertOk();
+        $this->assertSame($patchCount, count(array_filter($this->g->log, fn ($entry) => str_starts_with($entry, 'PATCH '))));
+    }
+
+    public function test_unreadable_google_token_requests_reconnection_instead_of_server_error(): void
+    {
+        [$t, $uid] = $this->user();
+        $account = $this->connect($uid, ['sync_course_schedules' => true]);
+        DB::table('getdone_google_accounts')->where('id', $account->id)->update([
+            'access_token' => 'invalid-ciphertext',
+            'refresh_token' => 'invalid-ciphertext',
+        ]);
+        $this->as($t);
+
+        $this->postJson('/api/google/course-schedules/sync')
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'google_reauth');
+        $this->getJson('/api/google/status')
+            ->assertOk()
+            ->assertJsonPath('data.needs_reauth', true);
+
+        $state = Crypt::encryptString(json_encode(['u' => $uid, 'exp' => time() + 600, 'n' => 'reauth']));
+        $this->get('/api/google/callback?code=reauth&state=' . urlencode($state))
+            ->assertRedirectContains('/profile?google=connected');
+        $reconnected = GoogleAccount::where('user_id', $uid)->firstOrFail();
+        $this->assertSame('access-1', $reconnected->access_token);
+        $this->assertSame('refresh-1', $reconnected->refresh_token);
+        $this->assertTrue($reconnected->sync_course_schedules);
+    }
+
+    public function test_deleting_course_removes_its_schedules_and_google_events(): void
+    {
+        [$t, $uid] = $this->user();
+        $course = $this->course($t);
+        $account = $this->connect($uid, ['sync_course_schedules' => true]);
+        $this->as($t);
+
+        $scheduleId = $this->postJson('/api/schedules', [
+            'course_id' => $course,
+            'type' => 'teori',
+            'day' => 'Senin',
+            'start_time' => '09:00',
+            'end_time' => '11:00',
+            'room' => '203',
+            'lecturer' => 'Dosen',
+        ])->assertCreated()->json('data.id');
+        $this->postJson('/api/google/course-schedules/sync')->assertOk();
+        $googleEventId = GoogleCourseEventLink::where('schedule_id', $scheduleId)->value('google_event_id');
+        $this->assertNotEmpty($googleEventId);
+
+        $this->deleteJson("/api/courses/$course")->assertOk();
+
+        $this->assertDatabaseMissing('getdone_course_schedules', ['id' => $scheduleId]);
+        $this->assertDatabaseMissing('getdone_google_course_event_links', ['schedule_id' => $scheduleId]);
+        $this->assertSame('cancelled', $this->g->events[$account->calendar_id][$googleEventId]['status']);
+    }
+
+    public function test_manual_schedule_sync_removes_stale_google_schedule_events(): void
+    {
+        [$t, $uid] = $this->user();
+        $course = $this->course($t);
+        $account = $this->connect($uid, ['sync_course_schedules' => true]);
+        $this->as($t);
+
+        $scheduleId = $this->postJson('/api/schedules', [
+            'course_id' => $course,
+            'type' => 'teori',
+            'day' => 'Senin',
+            'start_time' => '09:00',
+            'end_time' => '11:00',
+            'room' => '203',
+            'lecturer' => 'Dosen',
+        ])->assertCreated()->json('data.id');
+        $googleEventId = GoogleCourseEventLink::where('schedule_id', $scheduleId)->value('google_event_id');
+        $this->assertNotEmpty($googleEventId);
+
+        DB::table('getdone_course_schedules')->where('id', $scheduleId)->delete();
+
+        $this->postJson('/api/google/course-schedules/sync')
+            ->assertOk()
+            ->assertJsonPath('data.orphaned_deleted', 1)
+            ->assertJsonPath('data.remaining', 0);
+        $this->assertSame('cancelled', $this->g->events[$account->calendar_id][$googleEventId]['status']);
     }
 
     public function test_callback_success_encrypts_tokens_and_creates_calendar(): void

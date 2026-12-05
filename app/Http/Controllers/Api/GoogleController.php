@@ -13,6 +13,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 /** Menghubungkan akun Google (hanya dari halaman Profil), sinkronisasi, impor, dan putus koneksi. */
@@ -45,11 +46,22 @@ class GoogleController extends ApiController
     public function status(Request $request)
     {
         $a = $this->account($request);
+        if ($a && ! $a->needsReauth()) {
+            try {
+                $a->access_token;
+                $a->refresh_token;
+            } catch (DecryptException) {
+                $this->client->markReauth($a, 'Izin Google perlu diperbarui.');
+                $a->setAttribute('status', 'needs_reauth');
+            }
+        }
+
         return $this->ok([
             'configured' => $this->client->configured(),
             'connected' => (bool) $a,
             'needs_reauth' => $a?->needsReauth() ?? false,
             'email' => $a?->google_email,
+            'schedule_sync_enabled' => (bool) $a?->sync_course_schedules,
             'calendar_ready' => (bool) $a?->calendar_id,
             'can_import' => $a?->hasScope(GoogleClient::READ_SCOPE) ?? false,
             'last_synced_at' => $a?->last_synced_at?->toIso8601String(),
@@ -159,10 +171,24 @@ class GoogleController extends ApiController
             if (GoogleAccount::where('google_sub', $sub)->where('user_id', '!=', $user->id)->exists()) return $back('error', 'already_linked');
 
             $existing = GoogleAccount::where('user_id', $user->id)->first();
-            $refresh = $tokens['refresh_token'] ?? $existing?->refresh_token;
+            $existingRefresh = null;
+            $invalidStoredToken = false;
+            if ($existing) {
+                try {
+                    $existingRefresh = $existing->refresh_token;
+                } catch (DecryptException) {
+                    $invalidStoredToken = true;
+                }
+                try {
+                    $existing->access_token;
+                } catch (DecryptException) {
+                    $invalidStoredToken = true;
+                }
+            }
+            $refresh = $tokens['refresh_token'] ?? $existingRefresh;
             if (! $refresh) return $back('error', 'no_refresh');
 
-            $account = GoogleAccount::updateOrCreate(['user_id' => $user->id], [
+            $accountData = [
                 'google_sub' => $sub,
                 'google_email' => $info['email'] ?? null,
                 'access_token' => $tokens['access_token'],
@@ -171,7 +197,19 @@ class GoogleController extends ApiController
                 'scopes' => implode(' ', $granted),
                 'status' => 'connected',
                 'last_error' => null,
-            ]);
+            ];
+
+            if ($existing && $invalidStoredToken) {
+                DB::table($existing->getTable())->where('id', $existing->getKey())->update([
+                    ...$accountData,
+                    'access_token' => Crypt::encryptString($tokens['access_token']),
+                    'refresh_token' => Crypt::encryptString($refresh),
+                    'updated_at' => now(),
+                ]);
+                $account = GoogleAccount::findOrFail($existing->getKey());
+            } else {
+                $account = GoogleAccount::updateOrCreate(['user_id' => $user->id], $accountData);
+            }
             $this->sync->ensureCalendar($account);
         } catch (GoogleApiException $e) {
             return $back('error', $e->reason === 'accessNotConfigured' ? 'api_disabled' : 'google_error');
@@ -179,6 +217,31 @@ class GoogleController extends ApiController
             return $back('error', 'google_error');
         }
         return $back('connected');
+    }
+
+    /** Simpan pilihan sinkronisasi jadwal secara terpisah dari koneksi kalender dan sinkronisasi tugas. */
+    public function updateCourseScheduleSync(Request $request)
+    {
+        $data = $request->validate(['enabled' => ['required', 'boolean']]);
+        $a = $this->account($request);
+        if (! $a) return $this->fail('Hubungkan Google Calendar terlebih dahulu.', 409, 'google_not_connected');
+        if ($a->needsReauth()) return $this->fail('Koneksi Google berakhir. Hubungkan ulang akun Google.', 409, 'google_reauth');
+
+        $a->forceFill(['sync_course_schedules' => (bool) $data['enabled']])->save();
+        return $this->ok([
+            'schedule_sync_enabled' => (bool) $a->sync_course_schedules,
+        ], $a->sync_course_schedules ? 'Sinkronisasi jadwal diaktifkan.' : 'Sinkronisasi jadwal dijeda.');
+    }
+
+    /** Dorong satu batch jadwal; frontend mengulang selama masih ada jadwal tertunda. */
+    public function syncCourseSchedules(Request $request)
+    {
+        $a = $this->account($request);
+        if (! $a) return $this->fail('Hubungkan Google Calendar terlebih dahulu.', 409, 'google_not_connected');
+        if ($a->needsReauth()) return $this->fail('Koneksi Google berakhir. Hubungkan ulang akun Google.', 409, 'google_reauth');
+        if (! $a->sync_course_schedules) return $this->fail('Sinkronisasi jadwal kuliah belum diaktifkan.', 409, 'schedule_sync_disabled');
+
+        return $this->guard(fn () => $this->ok($this->sync->syncCourseSchedules($a), 'Sinkronisasi jadwal kuliah selesai.'));
     }
 
     /** Satu putaran sinkronisasi (tarik perubahan lalu dorong tugas tertunda). Frontend mengulang selama `remaining` > 0. */

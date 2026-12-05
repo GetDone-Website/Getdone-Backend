@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\AnalyticsController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\CourseController;
+use App\Http\Controllers\Api\CourseScheduleController;
 use App\Http\Controllers\Api\GoogleController;
 use App\Http\Controllers\Api\TaskController;
 use App\Http\Controllers\Api\UserController;
@@ -37,12 +38,16 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/courses/{course}/contract', [CourseController::class, 'uploadContract']);
     Route::get('/courses/{course}/contract', [CourseController::class, 'downloadContract']);
     Route::delete('/courses/{course}/contract', [CourseController::class, 'deleteContract']);
+    Route::get('/schedules/week', [CourseScheduleController::class, 'week']);
+    Route::apiResource('/schedules', CourseScheduleController::class)->only(['index', 'store', 'show', 'update', 'destroy']);
     Route::apiResource('/tasks', TaskController::class)->only(['index', 'store', 'show', 'update', 'destroy']);
     Route::get('/dashboard/summary', [AnalyticsController::class, 'dashboard']);
     Route::get('/analytics', [AnalyticsController::class, 'index']);
     Route::post('/analytics/focus-sessions', [AnalyticsController::class, 'storeFocus']);
     Route::get('/google/status', [GoogleController::class, 'status']);
     Route::post('/google/auth-url', [GoogleController::class, 'authUrl'])->middleware('throttle:20,1');
+    Route::put('/google/course-schedule-sync', [GoogleController::class, 'updateCourseScheduleSync']);
+    Route::post('/google/course-schedules/sync', [GoogleController::class, 'syncCourseSchedules'])->middleware('throttle:30,1');
     Route::post('/google/sync', [GoogleController::class, 'syncNow'])->middleware('throttle:30,1');
     Route::get('/google/events', [GoogleController::class, 'events'])->middleware('throttle:30,1');
     Route::post('/google/import', [GoogleController::class, 'import'])->middleware('throttle:20,1');
