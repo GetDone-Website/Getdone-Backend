@@ -224,8 +224,9 @@ class GoogleCalendarTest extends TestCase
         $this->get('/api/google/callback?code=a&state=garbage')->assertRedirectContains('reason=invalid_state');
         $old = Crypt::encryptString(json_encode(['u' => $uid, 'exp' => time() - 5, 'n' => 'x']));
         $this->get('/api/google/callback?code=a&state=' . urlencode($old))->assertRedirectContains('reason=invalid_state');
-        $this->get('/api/google/callback?error=access_denied')->assertRedirectContains('reason=denied');
         $ok = fn () => urlencode(Crypt::encryptString(json_encode(['u' => $uid, 'exp' => time() + 600, 'n' => 'x'])));
+        // Google selalu menyertakan `state` saat pengguna menolak izin.
+        $this->get('/api/google/callback?error=access_denied&state=' . $ok())->assertRedirectContains('reason=denied');
 
         $this->g->scope = 'openid email';
         $this->get('/api/google/callback?code=a&state=' . $ok())->assertRedirectContains('reason=scope_missing');

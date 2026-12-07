@@ -3,7 +3,9 @@ namespace App\Http\Controllers\Api;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Password;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Illuminate\Validation\ValidationException;
 
 class AuthController extends ApiController
@@ -44,7 +46,25 @@ class AuthController extends ApiController
     {
         $data = $request->validate(['email' => ['required', 'email']]);
         $email = mb_strtolower(trim($data['email']));
-        Password::broker()->sendResetLink(['email' => $email]);
+
+        // Mailer "log"/"array" hanya menyimpan email di server, tidak benar-benar mengirimkannya.
+        if (in_array(config('mail.default'), ['log', 'array'], true)) {
+            return $this->mailUnavailable(
+                'mail_not_configured',
+                'Pengiriman email belum dikonfigurasi di server (MAIL_MAILER). Hubungi pengelola GetDone.'
+            );
+        }
+
+        try {
+            Password::broker()->sendResetLink(['email' => $email]);
+        } catch (TransportExceptionInterface $e) {
+            Log::error('Gagal mengirim email reset kata sandi.', ['error' => $e->getMessage()]);
+
+            return $this->mailUnavailable(
+                'mail_send_failed',
+                'Email reset kata sandi gagal dikirim. Coba lagi beberapa saat lagi atau hubungi pengelola GetDone.'
+            );
+        }
 
         return $this->ok(null, 'Jika email terdaftar, tautan reset kata sandi telah dikirim ke email Anda.');
     }
@@ -73,5 +93,10 @@ class AuthController extends ApiController
         }
 
         return $this->ok(null, 'Kata sandi berhasil diperbarui. Silakan masuk dengan kata sandi baru.');
+    }
+
+    private function mailUnavailable(string $code, string $message)
+    {
+        return response()->json(['success' => false, 'code' => $code, 'message' => $message], 503);
     }
 }
