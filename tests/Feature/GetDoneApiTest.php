@@ -20,8 +20,13 @@ class GetDoneApiTest extends TestCase
         $this->app["auth"]->forgetGuards(); $this->withToken($a);
         $created = $this->postJson('/api/courses',['code'=>'CS101','title'=>'Web Dev','credits'=>3,'semester_status'=>'current']);
         $created->assertCreated(); $course = $created->json('data.id');
-        $task = $this->postJson('/api/tasks',['course_id'=>$course,'title'=>'API task','due_date'=>now()->addDay()->toISOString(),'status'=>'todo','priority'=>'high']);
-        $task->assertCreated(); $taskId = $task->json('data.id');
+        $task = $this->postJson('/api/tasks',['course_id'=>$course,'title'=>'API task','description'=>'Detail awal tugas','due_date'=>now()->addDay()->toISOString(),'status'=>'todo','priority'=>'high']);
+        $task->assertCreated()->assertJsonPath('data.description', 'Detail awal tugas');
+        $taskId = $task->json('data.id');
+        $this->putJson('/api/tasks/'.$taskId,['course_id'=>$course,'title'=>'API task','description'=>'Deskripsi diperbarui','due_date'=>now()->addDay()->toISOString(),'status'=>'todo','priority'=>'high'])
+            ->assertOk()
+            ->assertJsonPath('data.description', 'Deskripsi diperbarui');
+        $this->getJson('/api/tasks/'.$taskId)->assertOk()->assertJsonPath('data.description', 'Deskripsi diperbarui');
         $this->app["auth"]->forgetGuards(); $this->withToken($b);
         $this->getJson('/api/courses/'.$course)->assertNotFound();
         $this->putJson('/api/tasks/'.$taskId,['course_id'=>$course,'title'=>'Other user','due_date'=>now()->toISOString(),'status'=>'todo','priority'=>'medium'])->assertNotFound();
